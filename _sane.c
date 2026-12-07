@@ -29,6 +29,7 @@ PERFORMANCE OF THIS SOFTWARE.
 #include <Python.h>
 #include <sane/sane.h>
 
+#include <string.h>
 #include <sys/time.h>
 
 #define RAISE_IF(test, message) \
@@ -679,6 +680,25 @@ PySane_exit(PyObject *self, PyObject *args)
 }
 
 static PyObject *
+PySane_decode_device_field(const char *text, int is_name)
+{
+  if(!text)
+    Py_RETURN_NONE;
+
+  Py_ssize_t size = (Py_ssize_t) strlen(text);
+  if(is_name)
+    return PyUnicode_DecodeUTF8(text, size, "surrogateescape");
+
+  PyObject *value = PyUnicode_DecodeUTF8(text, size, NULL);
+  if(!value && PyErr_ExceptionMatches(PyExc_UnicodeDecodeError))
+    {
+      PyErr_Clear();
+      value = PyUnicode_DecodeLatin1(text, size, NULL);
+    }
+  return value;
+}
+
+static PyObject *
 PySane_get_devices(PyObject *self, PyObject *args)
 {
   int local_only = 0;
@@ -703,33 +723,69 @@ PySane_get_devices(PyObject *self, PyObject *args)
   for(i = 0; devices[i] != NULL; ++i)
     {
       const SANE_Device *dev = devices[i];
-      PyObject *tuple = Py_BuildValue("ssss", dev->name, dev->vendor,
-                                      dev->model, dev->type);
-      PyList_Append(list, tuple);
-      Py_XDECREF(tuple);
+      const char *fields[] = {dev->name, dev->vendor, dev->model, dev->type};
+      PyObject *tuple = PyTuple_New(4);
+      if(!tuple)
+        goto error;
+
+      for(int field = 0; field < 4; ++field)
+        {
+          PyObject *text = PySane_decode_device_field(fields[field], field == 0);
+          if(!text)
+            {
+              Py_DECREF(tuple);
+              goto error;
+            }
+          PyTuple_SET_ITEM(tuple, field, text);
+        }
+
+      int result = PyList_Append(list, tuple);
+      Py_DECREF(tuple);
+      if(result < 0)
+        goto error;
     }
 
   return list;
+
+error:
+  Py_DECREF(list);
+  return NULL;
 }
 
 static PyObject *
 PySane_open(PyObject *self, PyObject *args)
 {
-  char *name;
-  if(!PyArg_ParseTuple(args, "s", &name))
+  PyObject *device_name;
+  if(!PyArg_ParseTuple(args, "U", &device_name))
     return NULL;
-  
+
   if(PyType_Ready(&SaneDev_Type) < 0)
     return NULL;
 
+  PyObject *name_bytes = PyUnicode_AsEncodedString(device_name, "utf-8", "surrogateescape");
+  if(!name_bytes)
+    return NULL;
+
+  char *name;
+  if(PyBytes_AsStringAndSize(name_bytes, &name, NULL) < 0)
+    {
+      Py_DECREF(name_bytes);
+      return NULL;
+    }
+
   SaneDevObject *dev = PyObject_NEW(SaneDevObject, &SaneDev_Type);
-  RAISE_IF(dev == NULL, "Failed to create SaneDev object");
+  if(!dev)
+    {
+      Py_DECREF(name_bytes);
+      return NULL;
+    }
   dev->h = NULL;
 
   SANE_Status st;
   Py_BEGIN_ALLOW_THREADS
   st = sane_open(name, &(dev->h));
   Py_END_ALLOW_THREADS
+  Py_DECREF(name_bytes);
 
   if(st != SANE_STATUS_GOOD)
     {
