@@ -388,11 +388,15 @@ def get_devices(localOnly=False):
     Each tuple is of the format ``(device_name, vendor, model, type)``, with:
 
     * `device_name` -- The device name, suitable for passing to
-      :func:`sane.open`.
+      :func:`sane.open`. Non-UTF-8 bytes are preserved using
+      ``surrogateescape``. To retrieve the original bytes, call
+      ``device_name.encode("utf-8", "surrogateescape")``.
     * `vendor` -- The device vendor.
     * `model` -- The device model vendor.
     * `type` -- the device type, such as
       ``"virtual device"`` or ``"video camera"``.
+
+    Vendor, model, and type use Latin-1 if their bytes are invalid UTF-8.
 
     :returns: A list of scanning devices.
     :raises _sane.error: If an error occurs.
