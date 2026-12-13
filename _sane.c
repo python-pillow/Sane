@@ -43,6 +43,8 @@ static PyObject *ErrorObject;
 typedef struct {
   PyObject_HEAD
   SANE_Handle h;
+  SANE_Parameters cached_params;
+  int params_valid;
 } SaneDevObject;
 
 static PyTypeObject SaneDev_Type;
@@ -99,6 +101,9 @@ SaneDev_get_parameters(SaneDevObject *self, PyObject *args)
 
   if(st != SANE_STATUS_GOOD)
     return PySane_Error(st);
+
+  self->cached_params = p;
+  self->params_valid = 1;
   switch(p.format)
     {
       case(SANE_FRAME_GRAY):  format="gray"; break;
@@ -143,6 +148,7 @@ SaneDev_start(SaneDevObject *self, PyObject *args)
   Py_END_ALLOW_THREADS
   if(st != SANE_STATUS_GOOD)
     return PySane_Error(st);
+  self->params_valid = 0;
   Py_INCREF(Py_None);
   return Py_None;
 }
@@ -244,6 +250,21 @@ SaneDev_get_options(SaneDevObject *self, PyObject *args)
   return list;
 }
 
+/* Return the number of values in an option, or 0 for an invalid numeric
+   descriptor size. Strings, booleans, buttons and groups always hold one
+   value, even when their descriptor size spans several bytes. */
+static int
+option_max_values(const SANE_Option_Descriptor *d)
+{
+  if(d->type == SANE_TYPE_INT || d->type == SANE_TYPE_FIXED)
+    {
+      if(d->size <= 0 || d->size % (SANE_Int)sizeof(SANE_Word) != 0)
+        return 0;
+      return d->size / (SANE_Int)sizeof(SANE_Word);
+    }
+  return 1;
+}
+
 static PyObject *
 SaneDev_get_option(SaneDevObject *self, PyObject *args)
 {
@@ -256,7 +277,17 @@ SaneDev_get_option(SaneDevObject *self, PyObject *args)
   const SANE_Option_Descriptor *d = sane_get_option_descriptor(self->h, n);
   RAISE_IF(d == NULL, "Invalid option specified");
 
-  void *v = malloc(d->size + 1);
+  int max_values = option_max_values(d);
+  if(max_values == 0)
+    {
+      PyErr_SetString(ErrorObject, "Invalid numeric option size");
+      return NULL;
+    }
+
+  void *v = calloc((size_t)d->size + 1, 1);
+  if(v == NULL)
+    return PyErr_NoMemory();
+
   SANE_Status st = sane_control_option(self->h, n, SANE_ACTION_GET_VALUE, v,
                                        NULL);
 
@@ -267,26 +298,52 @@ SaneDev_get_option(SaneDevObject *self, PyObject *args)
     }
 
   PyObject *value = NULL;
-  switch(d->type)
+  if(max_values > 1)
     {
-    case SANE_TYPE_BOOL:
-    case SANE_TYPE_INT:
-      value = Py_BuildValue("i", *( (SANE_Int*)v) );
-      break;
-    case SANE_TYPE_FIXED:
-      value = Py_BuildValue("d", SANE_UNFIX((*((SANE_Fixed*)v))) );
-      break;
-    case SANE_TYPE_STRING:
-      value = PyUnicode_DecodeLatin1((const char *) v,
-                                   strlen((const char *) v),
-                                   NULL);
-      break;
-    case SANE_TYPE_BUTTON:
-    case SANE_TYPE_GROUP:
-      value = Py_BuildValue("O", Py_None);
-      break;
-    default:
-      PyErr_SetString(ErrorObject, "Unknown option type");
+      SANE_Word *words = (SANE_Word *)v;
+      value = PyList_New(max_values);
+      if(value == NULL)
+        {
+          free(v);
+          return NULL;
+        }
+      for(int i = 0; i < max_values; ++i)
+        {
+          PyObject *item = (d->type == SANE_TYPE_INT)
+            ? PyLong_FromLong((long)words[i])
+            : PyFloat_FromDouble(SANE_UNFIX(words[i]));
+          if(item == NULL)
+            {
+              Py_DECREF(value);
+              free(v);
+              return NULL;
+            }
+          PyList_SET_ITEM(value, i, item);
+        }
+    }
+  else
+    {
+      switch(d->type)
+        {
+        case SANE_TYPE_BOOL:
+        case SANE_TYPE_INT:
+          value = Py_BuildValue("i", *( (SANE_Int*)v) );
+          break;
+        case SANE_TYPE_FIXED:
+          value = Py_BuildValue("d", SANE_UNFIX((*((SANE_Fixed*)v))) );
+          break;
+        case SANE_TYPE_STRING:
+          value = PyUnicode_DecodeLatin1((const char *) v,
+                                       strlen((const char *) v),
+                                       NULL);
+          break;
+        case SANE_TYPE_BUTTON:
+        case SANE_TYPE_GROUP:
+          value = Py_BuildValue("O", Py_None);
+          break;
+        default:
+          PyErr_SetString(ErrorObject, "Unknown option type");
+        }
     }
 
   free(v);
@@ -306,55 +363,133 @@ SaneDev_set_option(SaneDevObject *self, PyObject *args)
   const SANE_Option_Descriptor *d = sane_get_option_descriptor(self->h, n);
   RAISE_IF(d == NULL, "Invalid option specified");
 
-  void *v = malloc(d->size + 1);
+  int max_values = option_max_values(d);
+  if(max_values == 0)
+    {
+      PyErr_SetString(ErrorObject, "Invalid numeric option size");
+      return NULL;
+    }
+
+  void *v = calloc((size_t)d->size + 1, 1);
+  if(v == NULL)
+    return PyErr_NoMemory();
   SANE_Word wordval;
 
-  switch(d->type)
+  if(max_values > 1)
     {
-    case SANE_TYPE_BOOL:
-    case SANE_TYPE_INT:
-      if(!PyLong_Check(value))
+      if(!PySequence_Check(value) || PyUnicode_Check(value) ||
+         PyBytes_Check(value))
         {
-          PyErr_SetString(PyExc_TypeError, "SANE_INT and SANE_BOOL require an integer");
+          PyErr_Format(PyExc_TypeError,
+                       "SANE array option requires a sequence of %d values",
+                       max_values);
           free(v);
           return NULL;
         }
-      wordval = PyLong_AsLong(value);
-      memcpy(v, &wordval, sizeof(SANE_Word));
-      break;
-    case SANE_TYPE_FIXED:
-      if(!PyFloat_Check(value))
-        {   
-          PyErr_SetString(PyExc_TypeError, "SANE_FIXED requires a floating point number");
-          free(v);
-          return NULL;
-        }
-      wordval = SANE_FIX(PyFloat_AsDouble(value));
-      memcpy(v, &wordval, sizeof(SANE_Word));
-      break;
-    case SANE_TYPE_STRING:
-      if(!PyUnicode_Check(value))
+      PyObject *seq = PySequence_Fast(value,
+                                      "SANE array option requires a sequence");
+      if(seq == NULL)
         {
-          PyErr_SetString(PyExc_TypeError, "SANE_STRING requires a string");
           free(v);
           return NULL;
         }
-      PyObject *strobj = PyUnicode_AsLatin1String(value);
-      if(!strobj)
+      Py_ssize_t given = PySequence_Fast_GET_SIZE(seq);
+      if(given != max_values)
         {
-          PyErr_SetString(PyExc_TypeError, "SANE_STRING requires a latin1 string");
+          PyErr_Format(PyExc_ValueError,
+                       "SANE array option requires %d values, got %zd",
+                       max_values, given);
+          Py_DECREF(seq);
           free(v);
           return NULL;
         }
-      strncpy(v, PyBytes_AsString(strobj), d->size - 1);
-      ((char*)v)[d->size - 1] = 0;
-      Py_DECREF(strobj);
-      break;
-    case SANE_TYPE_BUTTON:
-    case SANE_TYPE_GROUP:
-      PyErr_SetString(ErrorObject, "SANE_TYPE_BUTTON and SANE_TYPE_GROUP can't be set");
-      free(v);
-      return NULL;
+
+      SANE_Word *words = (SANE_Word *)v;
+      for(int i = 0; i < max_values; ++i)
+        {
+          PyObject *item = PySequence_Fast_GET_ITEM(seq, i);
+          if(d->type == SANE_TYPE_INT)
+            {
+              if(!PyLong_Check(item))
+                {
+                  PyErr_SetString(PyExc_TypeError,
+                                  "SANE_INT array values must be integers");
+                  Py_DECREF(seq);
+                  free(v);
+                  return NULL;
+                }
+              long item_value = PyLong_AsLong(item);
+              if(item_value == -1 && PyErr_Occurred())
+                {
+                  Py_DECREF(seq);
+                  free(v);
+                  return NULL;
+                }
+              words[i] = (SANE_Int)item_value;
+            }
+          else
+            {
+              double item_value = PyFloat_AsDouble(item);
+              if(item_value == -1.0 && PyErr_Occurred())
+                {
+                  Py_DECREF(seq);
+                  free(v);
+                  return NULL;
+                }
+              words[i] = SANE_FIX(item_value);
+            }
+        }
+      Py_DECREF(seq);
+    }
+  else
+    {
+      switch(d->type)
+        {
+        case SANE_TYPE_BOOL:
+        case SANE_TYPE_INT:
+          if(!PyLong_Check(value))
+            {
+              PyErr_SetString(PyExc_TypeError, "SANE_INT and SANE_BOOL require an integer");
+              free(v);
+              return NULL;
+            }
+          wordval = PyLong_AsLong(value);
+          memcpy(v, &wordval, sizeof(SANE_Word));
+          break;
+        case SANE_TYPE_FIXED:
+          if(!PyFloat_Check(value))
+            {
+              PyErr_SetString(PyExc_TypeError, "SANE_FIXED requires a floating point number");
+              free(v);
+              return NULL;
+            }
+          wordval = SANE_FIX(PyFloat_AsDouble(value));
+          memcpy(v, &wordval, sizeof(SANE_Word));
+          break;
+        case SANE_TYPE_STRING:
+          if(!PyUnicode_Check(value))
+            {
+              PyErr_SetString(PyExc_TypeError, "SANE_STRING requires a string");
+              free(v);
+              return NULL;
+            }
+          PyObject *strobj = PyUnicode_AsLatin1String(value);
+          if(!strobj)
+            {
+              PyErr_SetString(PyExc_TypeError, "SANE_STRING requires a latin1 string");
+              free(v);
+              return NULL;
+            }
+          strncpy(v, PyBytes_AsString(strobj), d->size - 1);
+          ((char*)v)[d->size - 1] = 0;
+          Py_DECREF(strobj);
+          break;
+        case SANE_TYPE_BUTTON:
+        case SANE_TYPE_GROUP:
+          PyErr_SetString(ErrorObject, "SANE_TYPE_BUTTON and SANE_TYPE_GROUP can't be set");
+          free(v);
+          return NULL;
+        }
     }
 
   SANE_Int info = 0;
@@ -399,11 +534,23 @@ SaneDev_snap(SaneDevObject *self, PyObject *args)
     }
   RAISE_IF(self->h == NULL, "SaneDev object is closed");
   
-  /* Get parameters, prepare buffers */
+  /* Get parameters, prepare buffers.
+     Use the cached params from the most recent get_parameters() call.
+     The epsonscan2 backend returns INVAL on a second sane_get_parameters()
+     call after sane_start; the wrapper's get_parameters() already retrieved
+     and cached the correct params. If the cache is empty (snap called
+     without a prior get_parameters), fall back to sane_get_parameters. */
   SANE_Parameters p = {};
-  st = sane_get_parameters(self->h, &p);
-  if(st != SANE_STATUS_GOOD)
-    return PySane_Error(st);
+  if(self->params_valid)
+    {
+      p = self->cached_params;
+    }
+  else
+    {
+      st = sane_get_parameters(self->h, &p);
+      if(st != SANE_STATUS_GOOD)
+        return PySane_Error(st);
+    }
   
   RAISE_IF(p.depth != 1 && p.depth != 8 && p.depth != 16, "Bad pixel depth");
   
@@ -455,9 +602,12 @@ SaneDev_snap(SaneDevObject *self, PyObject *args)
               st = sane_start(self->h);
               if(st != SANE_STATUS_GOOD)
                 break;
+              self->params_valid = 0;
               st = sane_get_parameters(self->h, &p);
               if(st != SANE_STATUS_GOOD)
                 break;
+              self->cached_params = p;
+              self->params_valid = 1;
               /* Continue reading */
               continue;
             }
@@ -725,6 +875,7 @@ PySane_open(PyObject *self, PyObject *args)
   SaneDevObject *dev = PyObject_NEW(SaneDevObject, &SaneDev_Type);
   RAISE_IF(dev == NULL, "Failed to create SaneDev object");
   dev->h = NULL;
+  dev->params_valid = 0;
 
   SANE_Status st;
   Py_BEGIN_ALLOW_THREADS

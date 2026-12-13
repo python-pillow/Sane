@@ -110,6 +110,18 @@ class class sane.SaneDev(devname)
 
       option = scanner['mode']
 
+   An integer or fixed-point option whose descriptor spans more than one
+   SANE word holds a vector. Reading such an option returns a list with
+   one element per value, and assigning to it requires a sequence of
+   exactly "Option.max_values" numbers:
+
+      table = scanner.red_gamma_table
+      scanner.red_gamma_table = [0] * scanner['red_gamma_table'].max_values
+
+   Assigning a single number to a multi-value option raises
+   "TypeError"; assigning a sequence of the wrong length raises
+   "ValueError".
+
    arr_scan()
 
       Convenience method which calls "SaneDev.start()" followed by
@@ -242,6 +254,10 @@ class class sane.Option(args, scanDev)
         etc.
 
       * *size* -- Size of the value in bytes.
+
+      * *max_values* -- Number of values the option holds. Integer and
+        fixed-point options may hold a vector; their values are exposed
+        as a list. All other option types hold one value.
 
       * *cap* -- Capabilities available: "CAP_EMULATED",
         "CAP_SOFT_SELECT",

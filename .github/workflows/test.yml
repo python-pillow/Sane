@@ -33,6 +33,15 @@ jobs:
         run: |
           python3 -m pip install .
 
+      - name: Test mock-backend regressions
+        # CPython only: the mock tests run the C extension under LD_PRELOAD,
+        # which is not reliable under cpyext (PyPy).
+        if: ${{ !contains(matrix.python-version, 'pypy') }}
+        shell: bash
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest tests/ -v
+
       - name: Lint
         shell: bash
         run: |
