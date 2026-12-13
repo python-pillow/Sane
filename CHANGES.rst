@@ -10,12 +10,21 @@ Unreleased
     `snap()`, instead of issuing a redundant `sane_get_parameters()` call.
     (fixes #107)
 
+- _sane.c, sane.py:
+
+  - Read and write integer and fixed-point SANE array options as Python
+    lists. `Option.max_values` reports the number of values. Assigning a
+    scalar to a multi-value option now raises `TypeError` instead of sending
+    one value and leaving the rest of the buffer undefined. (fixes #69)
+
 - tests:
 
   - Add a mock-backend regression test (`tests/mock/libsane_mock.c`) that
     emulates a backend returning `SANE_STATUS_INVAL` on a repeated
     `sane_get_parameters()` call, exercising snap() through the cached-params
     path (depth-8, depth-1, and snap without a prior get_parameters).
+  - Add mock-backend option tests covering scalar and vector reads, sequence
+    writes, rejected values and malformed descriptors.
 
 
 Version 2.9.2

@@ -1,5 +1,6 @@
 /*
- * Mock libsane backend for the SaneDev_snap params-cache regression test.
+ * Mock libsane backend for the SaneDev_snap params-cache regression test and
+ * the option-array tests.
  *
  * Emulates the epsonscan2 backend behavior (see epsonscan2_bug.md):
  * - sane_get_parameters() returns SANE_STATUS_INVAL on a second call after
@@ -8,9 +9,13 @@
  * - sane_read() accepts any request size and serves a deterministic byte
  *   stream (finding 13: the real backend accepts per-scanline reads).
  *
+ * It also exposes scalar and vector options for the array-option tests. The
+ * vector storage starts at a distinctive sentinel so a partial write is
+ * visible when the value is read back.
+ *
  * Loaded via LD_PRELOAD in a dedicated subprocess (see
- * tests/test_snap_chunked_read.py) so it only shadows libsane inside the
- * test's controlled process.
+ * tests/test_snap_chunked_read.py and tests/mock/run_options_mock.py) so it
+ * only shadows libsane inside the test's controlled process.
  *
  * Scenario knobs (environment variables):
  *   SNAP_MOCK_DEPTH      1 or 8 (default 8)
@@ -28,11 +33,126 @@
 #define MOCK_PPL_1   1700
 #define MOCK_BPL_1   213
 
+#define MOCK_OPTION_COUNT 11
+#define MOCK_ARRAY_VALUES 6
+#define MOCK_FIXED_VALUES 3
+#define MOCK_STRING_SIZE  32
+
+enum
+{
+  OPT_NUM_OPTIONS = 0,
+  OPT_INT_SCALAR,
+  OPT_FIXED_SCALAR,
+  OPT_STRING_SCALAR,
+  OPT_INT_ARRAY,
+  OPT_FIXED_ARRAY,
+  OPT_INT_ARRAY_RANGE,
+  OPT_INT_ARRAY_WORD_LIST,
+  OPT_INT_ARRAY_INACTIVE,
+  OPT_INT_ARRAY_MALFORMED,
+  OPT_BOOL_SCALAR
+};
+
 static SANE_Int g_depth = 8;
 static SANE_Int g_partial = 0;
 static long g_offset = 0;
 static int g_started = 0;
 static int g_get_params_count = 0;
+
+static SANE_Int g_int_scalar;
+static SANE_Fixed g_fixed_scalar;
+static SANE_Bool g_bool_scalar;
+static char g_string_scalar[MOCK_STRING_SIZE];
+static SANE_Int g_int_array[MOCK_ARRAY_VALUES];
+static SANE_Fixed g_fixed_array[MOCK_FIXED_VALUES];
+static SANE_Int g_int_array_range[MOCK_ARRAY_VALUES];
+static SANE_Int g_int_array_word_list[MOCK_ARRAY_VALUES];
+static SANE_Int g_int_array_inactive[MOCK_ARRAY_VALUES];
+
+static const SANE_Range g_int_range = { 0, 255, 1 };
+static const SANE_Word g_int_word_list[] = { 3, 1, 2, 3 };
+
+static const SANE_Option_Descriptor g_options[MOCK_OPTION_COUNT] = {
+  { "", "Number of options",
+    "Read-only option that specifies how many options a specific device supports.",
+    SANE_TYPE_INT, SANE_UNIT_NONE, sizeof(SANE_Int), SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "int-scalar", "Integer scalar", "A single integer.",
+    SANE_TYPE_INT, SANE_UNIT_NONE, sizeof(SANE_Int),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "fixed-scalar", "Fixed scalar", "A single fixed-point value.",
+    SANE_TYPE_FIXED, SANE_UNIT_NONE, sizeof(SANE_Fixed),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "string-scalar", "String scalar", "A string longer than one SANE word.",
+    SANE_TYPE_STRING, SANE_UNIT_NONE, MOCK_STRING_SIZE,
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "int-array", "Integer array", "Six integers.",
+    SANE_TYPE_INT, SANE_UNIT_NONE,
+    (SANE_Int)(MOCK_ARRAY_VALUES * sizeof(SANE_Int)),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "fixed-array", "Fixed array", "Three fixed-point values.",
+    SANE_TYPE_FIXED, SANE_UNIT_NONE,
+    (SANE_Int)(MOCK_FIXED_VALUES * sizeof(SANE_Fixed)),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "int-array-range", "Integer array range", "Six integers in 0..255.",
+    SANE_TYPE_INT, SANE_UNIT_NONE,
+    (SANE_Int)(MOCK_ARRAY_VALUES * sizeof(SANE_Int)),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_RANGE, { .range = &g_int_range } },
+  { "int-array-word-list", "Integer array word list",
+    "Six integers from a word list.",
+    SANE_TYPE_INT, SANE_UNIT_NONE,
+    (SANE_Int)(MOCK_ARRAY_VALUES * sizeof(SANE_Int)),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_WORD_LIST, { .word_list = g_int_word_list } },
+  { "int-array-inactive", "Integer array inactive",
+    "A vector that is currently inactive.",
+    SANE_TYPE_INT, SANE_UNIT_NONE,
+    (SANE_Int)(MOCK_ARRAY_VALUES * sizeof(SANE_Int)),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT | SANE_CAP_INACTIVE,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "int-array-malformed", "Integer array malformed",
+    "A vector whose size is not a whole number of words.",
+    SANE_TYPE_INT, SANE_UNIT_NONE, 6,
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+  { "bool-scalar", "Boolean scalar", "A single boolean.",
+    SANE_TYPE_BOOL, SANE_UNIT_NONE, sizeof(SANE_Bool),
+    SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT,
+    SANE_CONSTRAINT_NONE, { 0 } },
+};
+
+static void
+mock_reset_options(void)
+{
+  static const SANE_Int int_defaults[MOCK_ARRAY_VALUES] =
+    { 7, 8, 9, 10, 11, 12 };
+  static const SANE_Int range_defaults[MOCK_ARRAY_VALUES] =
+    { 4, 6, 8, 10, 12, 14 };
+  static const SANE_Int word_list_defaults[MOCK_ARRAY_VALUES] =
+    { 1, 2, 3, 1, 2, 3 };
+  static const SANE_Int inactive_defaults[MOCK_ARRAY_VALUES] =
+    { 21, 22, 23, 24, 25, 26 };
+
+  g_int_scalar = 42;
+  g_fixed_scalar = SANE_FIX(1.5);
+  g_bool_scalar = SANE_TRUE;
+  strcpy(g_string_scalar, "abc");
+  memcpy(g_int_array, int_defaults, sizeof(g_int_array));
+  g_fixed_array[0] = SANE_FIX(9.5);
+  g_fixed_array[1] = SANE_FIX(8.5);
+  g_fixed_array[2] = SANE_FIX(7.5);
+  memcpy(g_int_array_range, range_defaults, sizeof(g_int_array_range));
+  memcpy(g_int_array_word_list, word_list_defaults,
+         sizeof(g_int_array_word_list));
+  memcpy(g_int_array_inactive, inactive_defaults,
+         sizeof(g_int_array_inactive));
+}
 
 static void
 mock_configure(void)
@@ -65,6 +185,7 @@ sane_init(SANE_Int *version_code, SANE_Auth_Callback authorize)
 {
   (void)authorize;
   mock_configure();
+  mock_reset_options();
   g_offset = 0;
   g_started = 0;
   g_get_params_count = 0;
@@ -96,6 +217,7 @@ sane_open(SANE_String_Const devicename, SANE_Handle *handle)
 {
   (void)devicename;
   *handle = (SANE_Handle)&g_started;
+  mock_reset_options();
   g_started = 0;
   g_get_params_count = 0;
   g_offset = 0;
@@ -118,8 +240,25 @@ const SANE_Option_Descriptor *
 sane_get_option_descriptor(SANE_Handle handle, SANE_Int option)
 {
   (void)handle;
-  (void)option;
-  return NULL;
+  if(option < 0 || option >= MOCK_OPTION_COUNT)
+    return NULL;
+  return &g_options[option];
+}
+
+static SANE_Status
+control_array(SANE_Action action, void *value, void *storage, size_t size)
+{
+  if(action == SANE_ACTION_GET_VALUE)
+    {
+      memcpy(value, storage, size);
+      return SANE_STATUS_GOOD;
+    }
+  if(action == SANE_ACTION_SET_VALUE)
+    {
+      memcpy(storage, value, size);
+      return SANE_STATUS_GOOD;
+    }
+  return SANE_STATUS_INVAL;
 }
 
 SANE_Status
@@ -127,11 +266,85 @@ sane_control_option(SANE_Handle handle, SANE_Int option, SANE_Action action,
                     void *value, SANE_Int *info)
 {
   (void)handle;
-  (void)option;
-  (void)action;
-  (void)value;
-  (void)info;
-  return SANE_STATUS_INVAL;
+  if(info)
+    *info = 0;
+
+  switch(option)
+    {
+      case OPT_NUM_OPTIONS:
+        if(action == SANE_ACTION_GET_VALUE)
+          {
+            *(SANE_Int *)value = MOCK_OPTION_COUNT;
+            return SANE_STATUS_GOOD;
+          }
+        return SANE_STATUS_INVAL;
+      case OPT_INT_SCALAR:
+        if(action == SANE_ACTION_GET_VALUE)
+          {
+            *(SANE_Int *)value = g_int_scalar;
+            return SANE_STATUS_GOOD;
+          }
+        if(action == SANE_ACTION_SET_VALUE)
+          {
+            g_int_scalar = *(SANE_Int *)value;
+            return SANE_STATUS_GOOD;
+          }
+        return SANE_STATUS_INVAL;
+      case OPT_FIXED_SCALAR:
+        if(action == SANE_ACTION_GET_VALUE)
+          {
+            *(SANE_Fixed *)value = g_fixed_scalar;
+            return SANE_STATUS_GOOD;
+          }
+        if(action == SANE_ACTION_SET_VALUE)
+          {
+            g_fixed_scalar = *(SANE_Fixed *)value;
+            return SANE_STATUS_GOOD;
+          }
+        return SANE_STATUS_INVAL;
+      case OPT_STRING_SCALAR:
+        if(action == SANE_ACTION_GET_VALUE)
+          {
+            memcpy(value, g_string_scalar, sizeof(g_string_scalar));
+            return SANE_STATUS_GOOD;
+          }
+        if(action == SANE_ACTION_SET_VALUE)
+          {
+            memcpy(g_string_scalar, value, sizeof(g_string_scalar));
+            g_string_scalar[sizeof(g_string_scalar) - 1] = '\0';
+            return SANE_STATUS_GOOD;
+          }
+        return SANE_STATUS_INVAL;
+      case OPT_INT_ARRAY:
+        return control_array(action, value, g_int_array, sizeof(g_int_array));
+      case OPT_FIXED_ARRAY:
+        return control_array(action, value, g_fixed_array,
+                             sizeof(g_fixed_array));
+      case OPT_INT_ARRAY_RANGE:
+        return control_array(action, value, g_int_array_range,
+                             sizeof(g_int_array_range));
+      case OPT_INT_ARRAY_WORD_LIST:
+        return control_array(action, value, g_int_array_word_list,
+                             sizeof(g_int_array_word_list));
+      case OPT_INT_ARRAY_INACTIVE:
+        return SANE_STATUS_INVAL;
+      case OPT_INT_ARRAY_MALFORMED:
+        return SANE_STATUS_INVAL;
+      case OPT_BOOL_SCALAR:
+        if(action == SANE_ACTION_GET_VALUE)
+          {
+            *(SANE_Bool *)value = g_bool_scalar;
+            return SANE_STATUS_GOOD;
+          }
+        if(action == SANE_ACTION_SET_VALUE)
+          {
+            g_bool_scalar = *(SANE_Bool *)value;
+            return SANE_STATUS_GOOD;
+          }
+        return SANE_STATUS_INVAL;
+      default:
+        return SANE_STATUS_INVAL;
+    }
 }
 
 SANE_Status

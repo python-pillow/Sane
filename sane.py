@@ -41,6 +41,10 @@ class Option:
                   ``TYPE_STRING``, etc.
       * `unit` -- Units of this option. ``UNIT_NONE``, ``UNIT_PIXEL``, etc.
       * `size` -- Size of the value in bytes.
+      * `max_values` -- Number of values the option holds. Integer and
+                        fixed-point options may hold a vector; their values
+                        are exposed as a list. All other option types hold one
+                        value.
       * `cap` -- Capabilities available: ``CAP_EMULATED``, ``CAP_SOFT_SELECT``,
                  etc.
       * `constraint` -- Constraint on values. Possible values:
@@ -63,6 +67,17 @@ class Option:
             self.py_name = str(self.name)
         else:
             self.py_name = self.name.replace("-", "_")
+
+    @property
+    def max_values(self):
+        """Return the number of values the option holds.
+
+        Integer and fixed-point options may hold a vector; their values are
+        exposed as a list. All other option types hold one value.
+        """
+        if self.type in (_sane.TYPE_INT, _sane.TYPE_FIXED):
+            return max(1, self.size // _sane.SANE_WORD_SIZE)
+        return 1
 
     def is_active(self):
         """
@@ -156,6 +171,17 @@ class SaneDev:
       :func:`__getitem__`, i.e.::
 
           option = scanner['mode']
+
+      An integer or fixed-point option whose descriptor spans more than one
+      SANE word holds a vector. Reading such an option returns a list with one
+      element per value, and assigning to it requires a sequence of exactly
+      :attr:`Option.max_values` numbers::
+
+          table = scanner.red_gamma_table
+          scanner.red_gamma_table = [0] * scanner['red_gamma_table'].max_values
+
+      Assigning a single number to a multi-value option raises ``TypeError``;
+      assigning a sequence of the wrong length raises ``ValueError``.
 
     """
     def __init__(self, devname):
